@@ -3,7 +3,7 @@
 // ===========================================================
 const multer = require('multer'); // File upload handle karne ke liye
 const upload = multer({ dest: 'uploads/' }); // Temporary folder
-const { exec } = require('child_process'); // FFmpeg command chalane ke liye
+const { exec, execFile } = require('child_process'); // FFmpeg / yt-dlp command chalane ke liye
 const path = require('path');
 
 const fetch = (...args) => import('node-fetch').then(({default: fetch}) => fetch(...args));
@@ -932,9 +932,6 @@ Expected JSON output structure:
 /**
  * 🔥 FIX 1: ADDING MISSING EXPORT ROUTE (/api/export)
  * Yeh API frontend se aney wali custom styling aur subtitles ko video me permanently add (burn) karegi.
-/**
- * 🔥 FIX 1: ADDING MISSING EXPORT ROUTE (/api/export)
- * Yeh API frontend se aney wali custom styling aur subtitles ko video me permanently add (burn) karegi.
  */
 app.post('/api/export', express.json(), async (req, res) => {
     try {
@@ -1043,45 +1040,250 @@ app.post('/api/export', express.json(), async (req, res) => {
 });
 app.use('/outputs', express.static(path.join(__dirname, 'outputs')));
 app.use('/uploads', express.static(path.join(__dirname, 'uploads')));
+
 // ===================================================================
+// INSTAGRAM REEL DOWNLOADER HELPERS (GraphQL/Embed + yt-dlp Fallback)
 // ===================================================================
-// NEW TOOL: INSTAGRAM REEL DOWNLOADER ENDPOINT (yt-dlp)
+const IG_GRAPHQL_DOC_IDS = [
+    '8845758582119845',
+    '10015901848248088',
+    '17991233890457762'
+];
+
+function getInstaAgent() {
+    const proxyUrl = process.env.YTDLP_PROXY;
+    return proxyUrl ? new HttpsProxyAgent(proxyUrl) : undefined;
+}
+
+async function resolveInstagramShortcode(rawUrl) {
+    const agent = getInstaAgent();
+    let currentUrl = rawUrl.trim();
+    if (!/^https?:\/\//i.test(currentUrl)) {
+        currentUrl = 'https://' + currentUrl;
+    }
+
+    const extractCode = (u) => {
+        const match = u.match(/instagram\.com\/(?:[\w.]+\/)?(?:reel|reels|p|tv)\/([A-Za-z0-9_-]+)/i);
+        return match ? match[1] : null;
+    };
+
+    const directCode = extractCode(currentUrl);
+    if (directCode) return { shortcode: directCode, resolvedUrl: currentUrl };
+
+    // Follow redirects for /share/ links
+    try {
+        const res = await fetch(currentUrl, {
+            method: 'GET',
+            redirect: 'follow',
+            agent,
+            headers: {
+                'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.2 Mobile/15E148 Safari/604.1',
+                'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
+            }
+        });
+        const finalUrl = res.url || currentUrl;
+        const codeFromFinal = extractCode(finalUrl);
+        if (codeFromFinal) return { shortcode: codeFromFinal, resolvedUrl: finalUrl };
+
+        const html = await res.text();
+        const codeFromHtml = html.match(/\/(?:reel|reels|p|tv)\/([A-Za-z0-9_-]{5,})/);
+        if (codeFromHtml) {
+            return {
+                shortcode: codeFromHtml[1],
+                resolvedUrl: `https://www.instagram.com/reel/${codeFromHtml[1]}/`
+            };
+        }
+    } catch (err) {
+        console.warn('[IG Resolve] Redirect/HTML resolve failed:', err.message);
+    }
+
+    return { shortcode: null, resolvedUrl: currentUrl };
+}
+
+function findVideoUrlInObject(obj, depth = 0) {
+    if (!obj || typeof obj !== 'object' || depth > 8) return null;
+
+    if (typeof obj.video_url === 'string' && obj.video_url.startsWith('http')) {
+        return obj.video_url;
+    }
+    if (Array.isArray(obj.video_versions) && obj.video_versions.length > 0) {
+        const best = obj.video_versions.find(v => v && typeof v.url === 'string' && v.url.startsWith('http'));
+        if (best) return best.url;
+    }
+
+    for (const key of Object.keys(obj)) {
+        const val = obj[key];
+        if (val && typeof val === 'object') {
+            const found = findVideoUrlInObject(val, depth + 1);
+            if (found) return found;
+        }
+    }
+    return null;
+}
+
+async function fetchViaGraphQL(shortcode) {
+    if (!shortcode) return null;
+    const agent = getInstaAgent();
+
+    for (const docId of IG_GRAPHQL_DOC_IDS) {
+        try {
+            const body = new URLSearchParams({
+                variables: JSON.stringify({ shortcode }),
+                doc_id: docId
+            });
+
+            const res = await fetch('https://www.instagram.com/graphql/query', {
+                method: 'POST',
+                agent,
+                headers: {
+                    'Content-Type': 'application/x-www-form-urlencoded',
+                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+                    'X-IG-App-ID': '936619743392459',
+                    'X-Requested-With': 'XMLHttpRequest',
+                    'Referer': `https://www.instagram.com/reel/${shortcode}/`
+                },
+                body: body.toString()
+            });
+
+            if (res.status === 429) {
+                console.warn(`[IG GraphQL] 429 on doc_id ${docId}`);
+                continue;
+            }
+            if (!res.ok) continue;
+
+            const json = await res.json();
+            const videoUrl = findVideoUrlInObject(json);
+            if (videoUrl) return videoUrl;
+        } catch (err) {
+            console.warn(`[IG GraphQL] Error on doc_id ${docId}:`, err.message);
+        }
+    }
+
+    // Secondary lightweight embed HTML check
+    try {
+        const embedRes = await fetch(`https://www.instagram.com/p/${shortcode}/embed/captioned/`, {
+            method: 'GET',
+            agent,
+            headers: {
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+                'Referer': 'https://www.instagram.com/'
+            }
+        });
+        if (embedRes.ok) {
+            const html = await embedRes.text();
+            const mp4Match = html.match(/"video_url":"([^"]+)"/) || html.match(/<video[^>]+src="([^"]+)"/i);
+            if (mp4Match && mp4Match[1]) {
+                return mp4Match[1].replace(/\\u0026/g, '&').replace(/\\\//g, '/');
+            }
+        }
+    } catch (err) {
+        console.warn('[IG Embed] Fallback failed:', err.message);
+    }
+
+    return null;
+}
+
+function runYtDlpFile(args, timeoutMs = 45000) {
+    return new Promise((resolve, reject) => {
+        execFile('yt-dlp', args, { timeout: timeoutMs, maxBuffer: 10 * 1024 * 1024 }, (error, stdout, stderr) => {
+            if (error) return reject({ error, stdout, stderr });
+            resolve({ stdout, stderr });
+        });
+    });
+}
+
+async function fetchViaYtDlp(targetUrl) {
+    const baseArgs = [
+        '-g',
+        '-f', 'best[ext=mp4]/best',
+        '--format-sort', 'res:1080',
+        '--no-playlist',
+        '--no-warnings',
+        '--user-agent', 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.2 Mobile/15E148 Safari/604.1',
+        '--add-header', 'Referer:https://www.instagram.com/',
+        targetUrl
+    ];
+
+    const proxyUrl = process.env.YTDLP_PROXY;
+    const cookiesPath = process.env.YTDLP_COOKIES_PATH;
+
+    const attempts = [];
+    if (proxyUrl && cookiesPath && fs.existsSync(cookiesPath)) {
+        attempts.push(['--proxy', proxyUrl, '--cookies', cookiesPath, ...baseArgs]);
+    }
+    if (proxyUrl) attempts.push(['--proxy', proxyUrl, ...baseArgs]);
+    if (cookiesPath && fs.existsSync(cookiesPath)) attempts.push(['--cookies', cookiesPath, ...baseArgs]);
+    attempts.push(baseArgs);
+
+    let lastErr = null;
+    for (let i = 0; i < attempts.length; i++) {
+        try {
+            const { stdout } = await runYtDlpFile(attempts[i]);
+            const directLink = stdout
+                .split('\n')
+                .map(line => line.trim())
+                .find(line => line.startsWith('http'));
+            if (directLink) return { url: directLink, stderr: '' };
+        } catch (err) {
+            lastErr = err;
+            console.error(`yt-dlp attempt ${i + 1} failed:`, (err.stderr || err.error?.message || '').trim());
+        }
+    }
+
+    return { url: null, stderr: `${lastErr?.stderr || ''} ${lastErr?.error?.message || ''}` };
+}
+
 // ===================================================================
-// ===================================================================
-// NEW TOOL: INSTAGRAM REEL DOWNLOADER ENDPOINT (yt-dlp)
+// INSTAGRAM REEL DOWNLOADER ENDPOINT (GraphQL First -> yt-dlp Fallback)
 // ===================================================================
 app.post('/insta', async (req, res) => {
     const { url } = req.body;
 
-    if (!url) {
+    if (!url || typeof url !== 'string') {
         return res.status(400).json({ success: false, message: 'URL is required.' });
     }
 
-    // Command to get direct media URL & title using yt-dlp
-const command = `yt-dlp -g -f "best[ext=mp4]/best" --format-sort "res:1080" --no-playlist "${url}"`;
-    exec(command, (error, stdout, stderr) => {
-        if (error) {
-            console.error('yt-dlp Execution Error:', error.message);
-            return res.status(500).json({
-                success: false,
-                message: 'Failed to process video URL. Ensure yt-dlp is installed on server.'
-            });
-        }
+    let parsedUrl;
+    try {
+        parsedUrl = new URL(/^https?:\/\//i.test(url.trim()) ? url.trim() : `https://${url.trim()}`);
+    } catch {
+        return res.status(400).json({ success: false, message: 'Invalid URL format.' });
+    }
 
-        const directLink = stdout.trim().split('\n')[0];
+    if (!/(^|\.)instagram\.com$/i.test(parsedUrl.hostname)) {
+        return res.status(400).json({ success: false, message: 'Only Instagram URLs are supported.' });
+    }
 
-        if (directLink && directLink.startsWith('http')) {
-            return res.status(200).json({
-                success: true,
-                downloadUrl: directLink,
-                fileSize: 'Calculated dynamically'
-            });
-        } else {
-            return res.status(500).json({
-                success: false,
-                message: 'Could not fetch a valid media stream URL.'
-            });
-        }
+    const { shortcode, resolvedUrl } = await resolveInstagramShortcode(parsedUrl.toString());
+
+    // 1st Method: GraphQL / Embed
+    const graphqlUrl = await fetchViaGraphQL(shortcode);
+    if (graphqlUrl) {
+        return res.status(200).json({
+            success: true,
+            method: 'graphql',
+            downloadUrl: graphqlUrl,
+            fileSize: 'Calculated dynamically'
+        });
+    }
+
+    // 2nd Method: yt-dlp Fallback
+    const ytdlpResult = await fetchViaYtDlp(resolvedUrl);
+    if (ytdlpResult.url) {
+        return res.status(200).json({
+            success: true,
+            method: 'yt-dlp',
+            downloadUrl: ytdlpResult.url,
+            fileSize: 'Calculated dynamically'
+        });
+    }
+
+    const isRateLimited = /429|too many requests/i.test(ytdlpResult.stderr);
+    return res.status(isRateLimited ? 429 : 500).json({
+        success: false,
+        message: isRateLimited
+            ? 'Instagram rate-limited this request (HTTP 429). Configure YTDLP_PROXY or YTDLP_COOKIES_PATH.'
+            : 'Could not fetch a valid media stream URL.'
     });
 });
 
@@ -1095,7 +1297,13 @@ app.get('/download-file', async (req, res) => {
     }
 
     try {
-        const response = await fetch(videoUrl);
+        const response = await fetch(videoUrl, {
+            agent: getInstaAgent(),
+            headers: {
+                'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.2 Mobile/15E148 Safari/604.1',
+                'Referer': 'https://www.instagram.com/'
+            }
+        });
         if (!response.ok) {
             throw new Error(`Failed to fetch media stream: ${response.statusText}`);
         }
