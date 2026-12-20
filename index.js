@@ -3,7 +3,7 @@
 // ===========================================================
 const multer = require('multer'); // File upload handle karne ke liye
 const upload = multer({ dest: 'uploads/' }); // Temporary folder
-const { exec } = require('child_process'); // FFmpeg command chalane ke liye
+const { exec, execFile } = require('child_process'); // FFmpeg aur safe yt-dlp execution ke liye
 const path = require('path');
 
 const fetch = (...args) => import('node-fetch').then(({default: fetch}) => fetch(...args));
@@ -932,9 +932,6 @@ Expected JSON output structure:
 /**
  * 🔥 FIX 1: ADDING MISSING EXPORT ROUTE (/api/export)
  * Yeh API frontend se aney wali custom styling aur subtitles ko video me permanently add (burn) karegi.
-/**
- * 🔥 FIX 1: ADDING MISSING EXPORT ROUTE (/api/export)
- * Yeh API frontend se aney wali custom styling aur subtitles ko video me permanently add (burn) karegi.
  */
 app.post('/api/export', express.json(), async (req, res) => {
     try {
@@ -1043,46 +1040,161 @@ app.post('/api/export', express.json(), async (req, res) => {
 });
 app.use('/outputs', express.static(path.join(__dirname, 'outputs')));
 app.use('/uploads', express.static(path.join(__dirname, 'uploads')));
-// ===================================================================
-// ===================================================================
-// NEW TOOL: INSTAGRAM REEL DOWNLOADER ENDPOINT (yt-dlp)
-// ===================================================================
-// ===================================================================
-// NEW TOOL: INSTAGRAM REEL DOWNLOADER ENDPOINT (yt-dlp)
-// ===================================================================
-app.post('/insta', async (req, res) => {
-    const { url } = req.body;
 
-    if (!url) {
-        return res.status(400).json({ success: false, message: 'URL is required.' });
+// ===================================================================
+// INSTAGRAM REEL URL VALIDATION HELPER
+// ===================================================================
+const ALLOWED_INSTAGRAM_HOSTS = new Set([
+    'instagram.com',
+    'www.instagram.com',
+    'm.instagram.com'
+]);
+
+const ALLOWED_INSTAGRAM_PATH_PREFIXES = ['/reel/', '/p/', '/tv/'];
+
+function validateInstagramUrl(rawUrl) {
+    if (typeof rawUrl !== 'string') {
+        return { valid: false, message: 'URL is required.' };
     }
 
-    // Command to get direct media URL & title using yt-dlp
-const command = `yt-dlp -g -f "best[ext=mp4]/best" --format-sort "res:1080" --no-playlist "${url}"`;
-    exec(command, (error, stdout, stderr) => {
-        if (error) {
-            console.error('yt-dlp Execution Error:', error.message);
-            return res.status(500).json({
-                success: false,
-                message: 'Failed to process video URL. Ensure yt-dlp is installed on server.'
-            });
-        }
+    const trimmed = rawUrl.trim();
+    if (!trimmed) {
+        return { valid: false, message: 'URL is required.' };
+    }
 
-        const directLink = stdout.trim().split('\n')[0];
+    let parsed;
+    try {
+        parsed = new URL(trimmed);
+    } catch (_) {
+        return { valid: false, message: 'Invalid URL format.' };
+    }
 
-        if (directLink && directLink.startsWith('http')) {
-            return res.status(200).json({
-                success: true,
-                downloadUrl: directLink,
-                fileSize: 'Calculated dynamically'
+    if (parsed.protocol !== 'https:') {
+        return { valid: false, message: 'Only HTTPS Instagram URLs are allowed.' };
+    }
+
+    if (parsed.username || parsed.password) {
+        return { valid: false, message: 'Credentials in URL are not allowed.' };
+    }
+
+    const hostname = parsed.hostname.toLowerCase();
+    if (!ALLOWED_INSTAGRAM_HOSTS.has(hostname)) {
+        return { valid: false, message: 'Only instagram.com, www.instagram.com, or m.instagram.com URLs are allowed.' };
+    }
+
+    const hasAllowedPath = ALLOWED_INSTAGRAM_PATH_PREFIXES.some((prefix) =>
+        parsed.pathname.startsWith(prefix)
+    );
+    if (!hasAllowedPath) {
+        return { valid: false, message: 'Only Instagram /reel/, /p/, and /tv/ URLs are supported.' };
+    }
+
+    return { valid: true, normalizedUrl: parsed.toString() };
+}
+
+// ===================================================================
+// NEW TOOL: INSTAGRAM REEL DOWNLOADER ENDPOINT (yt-dlp)
+// ===================================================================
+app.post('/insta', (req, res) => {
+    const { url } = req.body || {};
+
+    const validation = validateInstagramUrl(url);
+    if (!validation.valid) {
+        return res.status(400).json({
+            success: false,
+            message: validation.message
+        });
+    }
+
+    const targetUrl = validation.normalizedUrl;
+    const args = [
+        '-g',
+        '-f', 'best[ext=mp4]/best',
+        '--format-sort', 'res:1080',
+        '--no-playlist',
+        '--no-warnings',
+        targetUrl
+    ];
+
+    execFile(
+        'yt-dlp',
+        args,
+        {
+            timeout: 45000,
+            maxBuffer: 10 * 1024 * 1024
+        },
+        (error, stdout, stderr) => {
+            const combinedOutput = `${stderr || ''}\n${stdout || ''}`;
+
+            if (error) {
+                console.error('[/insta] yt-dlp Execution Error:', {
+                    message: error.message,
+                    code: error.code,
+                    killed: error.killed,
+                    signal: error.signal,
+                    stderr: (stderr || '').trim().slice(0, 1000)
+                });
+
+                if (error.killed || error.signal === 'SIGTERM') {
+                    return res.status(504).json({
+                        success: false,
+                        message: 'Instagram request timed out while fetching the video.'
+                    });
+                }
+
+                if (/HTTP Error 429|Too Many Requests/i.test(combinedOutput)) {
+                    return res.status(429).json({
+                        success: false,
+                        message: 'Instagram has temporarily rate-limited this server (HTTP 429: Too Many Requests). Please try again later.'
+                    });
+                }
+
+                if (/login required|rate-limit reached|checkpoint|challenge_required|private|not available|inaccessible|401|403/i.test(combinedOutput)) {
+                    return res.status(403).json({
+                        success: false,
+                        message: 'This Instagram post/reel requires login or is private/inaccessible.'
+                    });
+                }
+
+                if (/Unsupported URL|is not a valid URL|Unable to extract|404|Not Found/i.test(combinedOutput)) {
+                    return res.status(400).json({
+                        success: false,
+                        message: 'Invalid or unavailable Instagram video URL.'
+                    });
+                }
+
+                return res.status(500).json({
+                    success: false,
+                    message: 'Failed to process video URL. Ensure yt-dlp is installed on the server.'
+                });
+            }
+
+            const lines = (stdout || '')
+                .split(/\r?\n/)
+                .map((line) => line.trim())
+                .filter(Boolean);
+
+            const directLink = lines.find((line) => /^https?:\/\//i.test(line));
+
+            if (directLink) {
+                return res.status(200).json({
+                    success: true,
+                    downloadUrl: directLink,
+                    fileSize: 'Calculated dynamically'
+                });
+            }
+
+            console.error('[/insta] No valid media URL in yt-dlp stdout:', {
+                stdout: (stdout || '').trim().slice(0, 500),
+                stderr: (stderr || '').trim().slice(0, 500)
             });
-        } else {
+
             return res.status(500).json({
                 success: false,
                 message: 'Could not fetch a valid media stream URL.'
             });
         }
-    });
+    );
 });
 
 // ===================================================================
