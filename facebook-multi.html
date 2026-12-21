@@ -1,4 +1,4 @@
-  <!DOCTYPE html>
+<!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
@@ -38,7 +38,6 @@
         gtag('js', new Date());
         gtag('config', 'G-ZPMC525FGT');
     </script>
-
     <script type="application/ld+json">
     {
       "@context": "https://schema.org",
@@ -243,7 +242,7 @@
         }
 
         .container {
-            max-width: 1100px;
+            max-width: 1400px;
             margin: 40px auto;
             padding: 0 20px;
             text-align: center;
@@ -301,21 +300,48 @@
 
         .btn-generate:hover { background: var(--primary-hover); transform: translateY(-1px); }
 
-        /* Grid for Players */
+        /* Grid for Players: 5 slots per row */
         #video-grid {
-            display: grid;
-            grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
-            gap: 20px;
-            margin-top: 40px;
             display: none;
+            grid-template-columns: repeat(5, minmax(0, 1fr));
+            gap: 16px;
+            margin-top: 40px;
         }
 
         .video-box {
             background: #000;
             border-radius: 12px;
-            aspect-ratio: 16/9;
+            aspect-ratio: 9/16;
             overflow: hidden;
             border: 1px solid var(--border);
+            position: relative;
+        }
+
+        .btn-remove {
+            position: absolute;
+            top: 8px;
+            right: 8px;
+            width: 30px;
+            height: 30px;
+            padding: 0;
+            border-radius: 50%;
+            border: none;
+            background: rgba(239, 68, 68, 0.92);
+            color: #ffffff;
+            font-weight: 700;
+            font-size: 14px;
+            line-height: 1;
+            cursor: pointer;
+            z-index: 10;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            transition: transform 0.2s, background 0.2s;
+        }
+
+        .btn-remove:hover {
+            background: #dc2626;
+            transform: scale(1.08);
         }
 
         iframe { width: 100%; height: 100%; border: none; }
@@ -410,7 +436,7 @@
             header { flex-direction: column; gap: 15px; }
             .input-wrapper { flex-direction: column; }
             input, button { width: 100%; }
-            #video-grid { grid-template-columns: 1fr 1fr; gap: 10px; }
+            #video-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
             h1 { font-size: 1.5rem; }
         }
     </style>
@@ -462,8 +488,8 @@
         </div>
 
         <div class="input-wrapper">
-            <input type="url" id="fbUrl" placeholder="https://www.facebook.com/watch/?v=...">
-            <input type="number" id="windowCount" value="4" min="1" max="25">
+            <input type="url" id="fbUrl" placeholder="https://www.facebook.com/watch/?v=... or Reel / Share URL">
+            <input type="number" id="windowCount" value="5" min="1" max="25">
             <button class="btn-generate" onclick="generateFBViews()">Start Preview</button>
         </div>
         <div style="margin-top: 25px; min-height: 250px;">
@@ -477,7 +503,10 @@
         </div>
     </div>
 
-    <div class="ad-container-mid">
+
+    <div id="video-grid"></div>
+
+        <div class="ad-container-mid">
         <ins class="adsbygoogle"
              style="display:block"
              data-ad-client="ca-pub-7020422718957281"
@@ -486,9 +515,6 @@
              data-full-width-responsive="true"></ins>
         <script>(adsbygoogle = window.adsbygoogle || []).push({});</script>
     </div>
-
-    <div id="video-grid"></div>
-
     <div class="related-tools-section">
         <h2>🛠️ Related Tools & Features</h2>
         <div class="tools-grid">
@@ -613,19 +639,48 @@
 </footer>
 
 <script>
+    function normalizeFacebookUrl(rawUrl) {
+        const trimmed = rawUrl.trim();
+        let parsed;
+        try {
+            parsed = new URL(trimmed.startsWith('http') ? trimmed : `https://${trimmed}`);
+        } catch (e) {
+            return trimmed;
+        }
+
+        const host = parsed.hostname.toLowerCase();
+        const isFbHost =
+            host === 'fb.watch' ||
+            host === 'facebook.com' ||
+            host.endsWith('.facebook.com');
+
+        if (!isFbHost) return null;
+
+        if (host === 'fb.watch') {
+            return `https://www.facebook.com${parsed.pathname}${parsed.search}`;
+        }
+
+        parsed.hostname = 'www.facebook.com';
+        return parsed.toString();
+    }
+
     function generateFBViews() {
-        const url = document.getElementById('fbUrl').value;
-        const count = document.getElementById('windowCount').value;
+        const rawUrl = document.getElementById('fbUrl').value.trim();
+        let count = parseInt(document.getElementById('windowCount').value, 10) || 5;
         const grid = document.getElementById('video-grid');
 
-        if (!url.includes('facebook.com')) {
-            alert("Please enter a valid Facebook Video or Reel URL");
+        const normalizedUrl = normalizeFacebookUrl(rawUrl);
+        if (!normalizedUrl) {
+            alert("Please enter a valid Facebook Video, Reel, or Share URL");
             return;
         }
 
-        // Facebook Embed URL conversion
-        const encodedUrl = encodeURIComponent(url);
+        if (count < 1) count = 1;
+        if (count > 25) count = 25;
+
+        const encodedUrl = encodeURIComponent(normalizedUrl);
         const embedUrl = `https://www.facebook.com/plugins/video.php?href=${encodedUrl}&show_text=0&width=500&autoplay=true&mute=1`;
+
         grid.innerHTML = '';
         grid.style.display = 'grid';
 
@@ -633,16 +688,30 @@
             const div = document.createElement('div');
             div.className = 'video-box';
 
+            const removeBtn = document.createElement('button');
+            removeBtn.type = 'button';
+            removeBtn.className = 'btn-remove';
+            removeBtn.title = 'Remove slot';
+            removeBtn.setAttribute('aria-label', 'Remove slot');
+            removeBtn.innerText = 'X';
+            removeBtn.onclick = function() {
+                this.parentElement.remove();
+                if (grid.children.length === 0) {
+                    grid.style.display = 'none';
+                }
+            };
+
             const iframe = document.createElement('iframe');
             iframe.src = embedUrl;
             iframe.setAttribute('allow', 'autoplay; clipboard-write; encrypted-media; picture-in-picture; web-share');
+            iframe.setAttribute('referrerpolicy', 'strict-origin-when-cross-origin');
             iframe.setAttribute('allowfullscreen', 'true');
 
+            div.appendChild(removeBtn);
             div.appendChild(iframe);
             grid.appendChild(div);
         }
 
-        // Scroll to players
         grid.scrollIntoView({ behavior: 'smooth' });
     }
 
