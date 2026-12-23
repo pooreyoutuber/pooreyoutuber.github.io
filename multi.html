@@ -637,7 +637,7 @@ function fmt(bytes) {
 }
 
 function setProgress(pct, label) {
-    progressFill.style.width = Math.min(100, Math.max(0, pct)) + '%';
+    progressFill.style.width = pct + '%';
     progressText.textContent = label;
 }
 
@@ -669,328 +669,7 @@ function handleFile(file) {
     progressWrap.style.display = 'none';
 }
 
-// ============================================================
-// IMPROVED COMPRESSION ENGINE
-// Goal: produce output as close as possible to target size
-// without exceeding it, while preserving quality as much as possible.
-// ============================================================
-
-// Binary-search quality for a fixed canvas (image) or page set (PDF).
-// Returns the blob that is closest to (but not over) targetBytes.
-async function binarySearchQuality(makeBlobFn, targetBytes, minQ, maxQ, maxIter) {
-    let lo = minQ, hi = maxQ;
-    let best = null;          // largest size that is still <= target
-    let smallest = null;      // absolute smallest we can produce
-
-    for (let i = 0; i < maxIter; i++) {
-        const mid = (lo + hi) / 2;
-        const blob = await makeBlobFn(mid);
-
-        if (!smallest || blob.size < smallest.size) {
-            smallest = blob;
-        }
-
-        if (blob.size <= targetBytes) {
-            if (!best || blob.size > best.size) {
-                best = blob;
-            }
-            lo = mid;          // try higher quality
-        } else {
-            hi = mid;          // too big → lower quality
-        }
-
-        // Early exit when we are very close
-        if (best && (targetBytes - best.size) / targetBytes < 0.015) break;
-        if (hi - lo < 0.004) break;
-    }
-
-    return { best, smallest };
-}
-
-// ---------- IMAGE COMPRESSION ----------
-function dataURItoBlob(dataURI) {
-    const [head, data] = dataURI.split(',');
-    const mime = head.match(/:(.*?);/)[1];
-    const raw  = atob(data);
-    const buf  = new Uint8Array(raw.length);
-    for (let i = 0; i < raw.length; i++) buf[i] = raw.charCodeAt(i);
-    return new Blob([buf], { type: mime });
-}
-
-function compressImage(file, targetBytes) {
-    return new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onerror = () => reject(new Error('Cannot read file'));
-        reader.onload  = e => {
-            const img = new Image();
-            img.onerror = () => reject(new Error('Cannot load image'));
-            img.onload  = async () => {
-                try {
-                    setProgress(12, 'Analyzing image…');
-
-                    const origW = img.width;
-                    const origH = img.height;
-                    const isPNG = file.type === 'image/png' ||
-                                  file.name.toLowerCase().endsWith('.png');
-                    const isWEBP = file.type === 'image/webp' ||
-                                   file.name.toLowerCase().endsWith('.webp');
-
-                    // Decide output format
-                    // - Keep PNG only when transparency is likely needed and size allows
-                    // - Prefer JPEG for photos (much better size/quality trade-off)
-                    // - WEBP when original is WEBP and browser supports it
-                    let outputMime = 'image/jpeg';
-                    let outputExt  = 'jpg';
-                    let qualityRange = [0.05, 0.95];
-
-                    // Try to detect if PNG has real transparency
-                    let hasTransparency = false;
-                    if (isPNG) {
-                        const testCanvas = document.createElement('canvas');
-                        testCanvas.width = Math.min(64, origW);
-                        testCanvas.height = Math.min(64, origH);
-                        const tctx = testCanvas.getContext('2d');
-                        tctx.drawImage(img, 0, 0, testCanvas.width, testCanvas.height);
-                        const data = tctx.getImageData(0, 0, testCanvas.width, testCanvas.height).data;
-                        for (let i = 3; i < data.length; i += 4) {
-                            if (data[i] < 250) { hasTransparency = true; break; }
-                        }
-                    }
-
-                    if (hasTransparency) {
-                        // PNG is lossless → we can only reduce size by scaling dimensions
-                        outputMime = 'image/png';
-                        outputExt  = 'png';
-                    } else if (isWEBP && typeof document.createElement('canvas').toDataURL === 'function') {
-                        // Prefer WEBP when original is WEBP (better compression)
-                        try {
-                            const test = document.createElement('canvas').toDataURL('image/webp', 0.5);
-                            if (test.startsWith('data:image/webp')) {
-                                outputMime = 'image/webp';
-                                outputExt  = 'webp';
-                            }
-                        } catch (_) {}
-                    }
-
-                    // Adaptive scale steps – denser near 1.0 for better quality
-                    const scaleSteps = [];
-                    // High quality first
-                    for (let s = 1.00; s >= 0.70; s -= 0.04) scaleSteps.push(+s.toFixed(2));
-                    for (let s = 0.66; s >= 0.35; s -= 0.05) scaleSteps.push(+s.toFixed(2));
-                    for (let s = 0.30; s >= 0.08; s -= 0.04) scaleSteps.push(+s.toFixed(2));
-                    // remove duplicates
-                    const uniqueScales = [...new Set(scaleSteps)];
-
-                    let bestUnder = null;   // largest size still <= target
-                    let smallestSeen = null;
-
-                    const closeEnoughRatio = 0.025; // 2.5 % of target is good enough
-
-                    for (let i = 0; i < uniqueScales.length; i++) {
-                        const scale = uniqueScales[i];
-                        const w = Math.max(1, Math.round(origW * scale));
-                        const h = Math.max(1, Math.round(origH * scale));
-
-                        const canvas = document.createElement('canvas');
-                        canvas.width  = w;
-                        canvas.height = h;
-                        const ctx = canvas.getContext('2d');
-
-                        // High-quality downscaling
-                        ctx.imageSmoothingEnabled = true;
-                        ctx.imageSmoothingQuality = 'high';
-                        ctx.drawImage(img, 0, 0, w, h);
-
-                        setProgress(15 + Math.round((i / uniqueScales.length) * 70),
-                                    `Optimizing (${Math.round(scale * 100)}%)…`);
-
-                        if (outputMime === 'image/png') {
-                            // Lossless – only scale matters
-                            const blob = dataURItoBlob(canvas.toDataURL('image/png'));
-                            if (!smallestSeen || blob.size < smallestSeen.size) smallestSeen = blob;
-                            if (blob.size <= targetBytes) {
-                                if (!bestUnder || blob.size > bestUnder.size) bestUnder = blob;
-                                // We can stop early if we are close
-                                if ((targetBytes - blob.size) / targetBytes <= closeEnoughRatio) break;
-                            }
-                        } else {
-                            // Lossy format – binary search quality
-                            const makeBlob = (q) => {
-                                return dataURItoBlob(canvas.toDataURL(outputMime, q));
-                            };
-
-                            const { best, smallest } = await binarySearchQuality(
-                                makeBlob, targetBytes, qualityRange[0], qualityRange[1], 18
-                            );
-
-                            if (smallest && (!smallestSeen || smallest.size < smallestSeen.size)) {
-                                smallestSeen = smallest;
-                            }
-                            if (best && (!bestUnder || best.size > bestUnder.size)) {
-                                bestUnder = best;
-                            }
-
-                            // Close enough → stop searching lower scales
-                            if (bestUnder && (targetBytes - bestUnder.size) / targetBytes <= closeEnoughRatio) {
-                                break;
-                            }
-                        }
-
-                        // Free memory
-                        canvas.width = 0;
-                        canvas.height = 0;
-                    }
-
-                    const finalBlob = bestUnder || smallestSeen;
-                    if (!finalBlob) throw new Error('Could not produce a compressed image');
-
-                    const reached = !!bestUnder && finalBlob.size <= targetBytes;
-
-                    setProgress(96, 'Saving…');
-                    const outName = file.name.replace(/\.[^.]+$/, '') + '_compressed.' + outputExt;
-                    showResult(finalBlob, file.size, outName, reached);
-                    resolve();
-                } catch (err) {
-                    reject(err);
-                }
-            };
-            img.src = e.target.result;
-        };
-        reader.readAsDataURL(file);
-    });
-}
-
-// ---------- PDF COMPRESSION ----------
-async function buildPdfFromCanvases(canvases, quality) {
-    const pdfDoc = await PDFLib.PDFDocument.create();
-    for (const canvas of canvases) {
-        // Prefer JPEG – dramatically smaller than PNG for photographic / scanned content
-        const jpegDataUrl = canvas.toDataURL('image/jpeg', quality);
-        const jpegBytes   = base64ToBytes(jpegDataUrl.split(',')[1]);
-        const jpegImage   = await pdfDoc.embedJpg(jpegBytes);
-        const page        = pdfDoc.addPage([jpegImage.width, jpegImage.height]);
-        page.drawImage(jpegImage, {
-            x: 0, y: 0,
-            width: jpegImage.width,
-            height: jpegImage.height
-        });
-    }
-    const bytes = await pdfDoc.save({ useObjectStreams: true });
-    return new Blob([bytes], { type: 'application/pdf' });
-}
-
-function base64ToBytes(b64) {
-    const raw = atob(b64);
-    const buf = new Uint8Array(raw.length);
-    for (let i = 0; i < raw.length; i++) buf[i] = raw.charCodeAt(i);
-    return buf;
-}
-
-async function compressPDF(file, targetBytes) {
-    setProgress(6, 'Loading PDF…');
-
-    const arrayBuffer = await file.arrayBuffer();
-    const pdfJS = await pdfjsLib.getDocument({ data: arrayBuffer }).promise;
-    const numPages = pdfJS.numPages;
-
-    setProgress(12, `Loaded ${numPages} page(s). Preparing…`);
-
-    // Adaptive scale list – start high, go lower only if needed
-    // For large files we begin a bit lower to save time/memory
-    const origMB = file.size / (1024 * 1024);
-    let scaleList;
-    if (origMB > 25) {
-        scaleList = [1.4, 1.2, 1.0, 0.85, 0.7, 0.55, 0.4, 0.3, 0.22];
-    } else if (origMB > 10) {
-        scaleList = [1.6, 1.4, 1.2, 1.0, 0.85, 0.7, 0.55, 0.4, 0.3];
-    } else {
-        scaleList = [2.0, 1.7, 1.45, 1.25, 1.1, 0.95, 0.8, 0.65, 0.5, 0.35];
-    }
-
-    let bestUnder = null;
-    let smallestSeen = null;
-    const closeEnoughRatio = 0.03; // 3 % is excellent for PDFs
-
-    // Process page-by-page to limit memory
-    for (let si = 0; si < scaleList.length; si++) {
-        const scale = scaleList[si];
-        setProgress(14 + Math.round((si / scaleList.length) * 68),
-                    `Rendering at ${Math.round(scale * 100)}%…`);
-
-        // Render all pages at this scale
-        const pageCanvases = [];
-        for (let p = 1; p <= numPages; p++) {
-            const page = await pdfJS.getPage(p);
-            const viewport = page.getViewport({ scale });
-            const canvas = document.createElement('canvas');
-            // Cap extremely large canvases to avoid browser crashes
-            const maxDim = 4096;
-            let w = Math.round(viewport.width);
-            let h = Math.round(viewport.height);
-            if (w > maxDim || h > maxDim) {
-                const ratio = Math.min(maxDim / w, maxDim / h);
-                w = Math.round(w * ratio);
-                h = Math.round(h * ratio);
-            }
-            canvas.width = w;
-            canvas.height = h;
-            const ctx = canvas.getContext('2d', { alpha: false });
-            // White background (important for JPEG)
-            ctx.fillStyle = '#ffffff';
-            ctx.fillRect(0, 0, w, h);
-            await page.render({
-                canvasContext: ctx,
-                viewport: page.getViewport({ scale: scale * (w / viewport.width) })
-            }).promise;
-            pageCanvases.push(canvas);
-
-            // Yield to UI occasionally on long documents
-            if (p % 4 === 0) {
-                await new Promise(r => setTimeout(r, 0));
-            }
-        }
-
-        // Binary search JPEG quality for this set of canvases
-        const makeBlob = async (q) => buildPdfFromCanvases(pageCanvases, q);
-        const { best, smallest } = await binarySearchQuality(
-            makeBlob, targetBytes, 0.08, 0.92, 16
-        );
-
-        if (smallest && (!smallestSeen || smallest.size < smallestSeen.size)) {
-            smallestSeen = smallest;
-        }
-        if (best && (!bestUnder || best.size > bestUnder.size)) {
-            bestUnder = best;
-        }
-
-        // Free canvas memory immediately
-        for (const c of pageCanvases) {
-            c.width = 0;
-            c.height = 0;
-        }
-        pageCanvases.length = 0;
-
-        // Close enough → no need to try lower scales
-        if (bestUnder && (targetBytes - bestUnder.size) / targetBytes <= closeEnoughRatio) {
-            break;
-        }
-
-        // If even the highest quality at this scale is already under target,
-        // higher scales would only make the file bigger, so we can stop.
-        // (We already tried higher scales first.)
-    }
-
-    const finalBlob = bestUnder || smallestSeen;
-    if (!finalBlob) throw new Error('Could not produce a compressed PDF');
-
-    const reached = !!bestUnder && finalBlob.size <= targetBytes;
-
-    setProgress(97, 'Saving PDF…');
-    const outName = file.name.replace(/\.[^.]+$/, '') + '_compressed.pdf';
-    showResult(finalBlob, file.size, outName, reached);
-}
-
-// ---------- MAIN TRIGGER ----------
+// Compression Trigger
 compressBtn.addEventListener('click', async () => {
     if (!selectedFile) {
         alert('Please select a PDF or Image file first.');
@@ -999,12 +678,8 @@ compressBtn.addEventListener('click', async () => {
 
     const val  = parseFloat(document.getElementById('targetSize').value);
     const unit = document.getElementById('sizeUnit').value;
-    if (!val || val <= 0) {
-        alert('Please enter a valid target size.');
-        return;
-    }
+    if (!val || val <= 0) { alert('Please enter a valid target size.'); return; }
 
-    // Strict 1024-based conversion
     let targetBytes = val * 1024;
     if (unit === 'MB') targetBytes *= 1024;
 
@@ -1016,27 +691,159 @@ compressBtn.addEventListener('click', async () => {
     compressBtn.disabled = true;
     progressWrap.style.display = 'block';
     resultBox.style.display    = 'none';
-    setProgress(3, 'Starting…');
+    setProgress(5, 'Starting…');
 
     try {
-        if (selectedFile.type === 'application/pdf' ||
-            selectedFile.name.toLowerCase().endsWith('.pdf')) {
+        if (selectedFile.type === 'application/pdf' || /\.pdf$/i.test(selectedFile.name)) {
             await compressPDF(selectedFile, targetBytes);
-        } else if (selectedFile.type.startsWith('image/') ||
-                   /\.(jpe?g|png|webp|gif|bmp)$/i.test(selectedFile.name)) {
+        } else if (selectedFile.type.startsWith('image/') || /\.(jpe?g|png|webp)$/i.test(selectedFile.name)) {
             await compressImage(selectedFile, targetBytes);
         } else {
-            alert('Unsupported file type. Please use PDF, JPG, PNG or WEBP.');
+            alert('Unsupported file type.'); 
             compressBtn.disabled = false;
             progressWrap.style.display = 'none';
         }
     } catch (err) {
         console.error(err);
-        alert('Error during compression: ' + (err.message || err));
+        alert('Error during compression: ' + err.message);
         compressBtn.disabled = false;
         progressWrap.style.display = 'none';
     }
 });
+
+// ===== Shared helpers =====
+const tick = () => new Promise(r => setTimeout(r, 0));
+
+function canvasToBlob(canvas, quality) {
+    return new Promise((resolve, reject) => {
+        canvas.toBlob(b => (b ? resolve(b) : reject(new Error('Canvas encode failed'))), 'image/jpeg', quality);
+    });
+}
+
+function loadImage(file) {
+    return new Promise((resolve, reject) => {
+        const url = URL.createObjectURL(file);
+        const img = new Image();
+        img.onload  = () => { URL.revokeObjectURL(url); resolve(img); };
+        img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('Cannot load image (format not supported by this browser)')); };
+        img.src = url;
+    });
+}
+
+// Binary-search the highest JPEG quality whose output fits the target.
+// makeBlob(quality) must return a Blob. Returns { fit, lowest }.
+async function searchQuality(makeBlob, targetBytes) {
+    const lowest = await makeBlob(0.05);
+    if (lowest.size > targetBytes) return { fit: null, lowest };
+
+    const top = await makeBlob(0.95);
+    if (top.size <= targetBytes) return { fit: top, lowest };
+
+    let fit = lowest, lo = 0.05, hi = 0.95;
+    for (let i = 0; i < 7; i++) {
+        const mid = (lo + hi) / 2;
+        const b = await makeBlob(mid);
+        if (b.size <= targetBytes) { fit = b; lo = mid; }
+        else hi = mid;
+        await tick();
+    }
+    return { fit, lowest };
+}
+
+// ===== Image compression =====
+async function compressImage(file, targetBytes) {
+    setProgress(10, 'Loading image…');
+    const img = await loadImage(file);
+
+    // Largest scale first, so the highest resolution that fits is kept.
+    const scales = [1, 0.85, 0.7, 0.55, 0.42, 0.3, 0.2, 0.12];
+    let result = null, lowest = null;
+
+    for (let si = 0; si < scales.length; si++) {
+        const s = scales[si];
+        setProgress(15 + Math.round((si / scales.length) * 75), `Optimizing at ${Math.round(s * 100)}% size…`);
+
+        const canvas = document.createElement('canvas');
+        canvas.width  = Math.max(1, Math.round(img.naturalWidth * s));
+        canvas.height = Math.max(1, Math.round(img.naturalHeight * s));
+        const ctx = canvas.getContext('2d');
+        ctx.fillStyle = '#ffffff';                      // PNG/WEBP transparency becomes white, not black
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+
+        const r = await searchQuality(q => canvasToBlob(canvas, q), targetBytes);
+        lowest = r.lowest;
+        if (r.fit) { result = r.fit; break; }
+        await tick();
+    }
+
+    setProgress(96, 'Saving…');
+    const outName = file.name.replace(/\.[^.]+$/, '') + '_compressed.jpg';
+    showResult(result || lowest, file.size, outName, !!result);
+}
+
+// ===== PDF compression =====
+// Renders every page once at the given scale. Pages are kept as canvases so
+// quality can be retuned without re-rendering.
+async function renderPages(pdfJS, scale) {
+    const out = [];
+    for (let p = 1; p <= pdfJS.numPages; p++) {
+        const page = await pdfJS.getPage(p);
+        const vp = page.getViewport({ scale });
+        const canvas = document.createElement('canvas');
+        canvas.width  = Math.max(1, Math.round(vp.width));
+        canvas.height = Math.max(1, Math.round(vp.height));
+        const ctx = canvas.getContext('2d');
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        await page.render({ canvasContext: ctx, viewport: vp }).promise;
+        out.push({ canvas, pw: vp.width / scale, ph: vp.height / scale });
+        page.cleanup();
+        setProgress(Math.min(70, 10 + Math.round((p / pdfJS.numPages) * 20)), `Rendering page ${p} of ${pdfJS.numPages}…`);
+        await tick();
+    }
+    return out;
+}
+
+async function buildPdf(pages, quality) {
+    const doc = await PDFLib.PDFDocument.create();
+    for (const p of pages) {
+        const jpg = await canvasToBlob(p.canvas, quality);
+        const img = await doc.embedJpg(new Uint8Array(await jpg.arrayBuffer()));
+        const page = doc.addPage([p.pw, p.ph]);
+        page.drawImage(img, { x: 0, y: 0, width: p.pw, height: p.ph });
+    }
+    const bytes = await doc.save({ useObjectStreams: true });
+    return new Blob([bytes], { type: 'application/pdf' });
+}
+
+async function compressPDF(file, targetBytes) {
+    setProgress(5, 'Loading PDF…');
+    const pdfJS = await pdfjsLib.getDocument({ data: await file.arrayBuffer() }).promise;
+
+    // Big documents start lower to keep memory and time under control.
+    const scales = pdfJS.numPages > 20
+        ? [1.2, 1.0, 0.8, 0.6, 0.45, 0.35]
+        : [2.0, 1.5, 1.2, 1.0, 0.8, 0.6, 0.45, 0.35];
+
+    let result = null, lowest = null;
+    try {
+        for (const s of scales) {
+            const pages = await renderPages(pdfJS, s);
+            setProgress(75, `Fitting into target at ${Math.round(s * 100)}% resolution…`);
+            const r = await searchQuality(q => buildPdf(pages, q), targetBytes);
+            lowest = r.lowest;
+            pages.forEach(p => { p.canvas.width = 0; p.canvas.height = 0; }); // free memory
+            if (r.fit) { result = r.fit; break; }
+        }
+    } finally {
+        pdfJS.destroy();
+    }
+
+    setProgress(96, 'Saving PDF…');
+    const outName = file.name.replace(/\.[^.]+$/, '') + '_compressed.pdf';
+    showResult(result || lowest, file.size, outName, !!result);
+}
 </script>
 </body>
 </html>
