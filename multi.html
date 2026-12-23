@@ -713,136 +713,153 @@ compressBtn.addEventListener('click', async () => {
 
 // ===== Shared helpers =====
 const tick = () => new Promise(r => setTimeout(r, 0));
+const MAX_PIXELS = 16000000; // safe canvas limit for mobile browsers
 
 function canvasToBlob(canvas, quality) {
     return new Promise((resolve, reject) => {
-        canvas.toBlob(b => (b ? resolve(b) : reject(new Error('Canvas encode failed'))), 'image/jpeg', quality);
+        canvas.toBlob(b => (b ? resolve(b) : reject(new Error('Image too large for this device'))), 'image/jpeg', quality);
     });
 }
 
-function loadImage(file) {
-    return new Promise((resolve, reject) => {
-        const url = URL.createObjectURL(file);
-        const img = new Image();
-        img.onload  = () => { URL.revokeObjectURL(url); resolve(img); };
-        img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('Cannot load image (format not supported by this browser)')); };
-        img.src = url;
-    });
+function freeCanvas(c) { c.width = 0; c.height = 0; }
+
+function newCanvas(w, h) {
+    const c = document.createElement('canvas');
+    c.width = Math.max(1, Math.round(w));
+    c.height = Math.max(1, Math.round(h));
+    const ctx = c.getContext('2d');
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, c.width, c.height);
+    return c;
 }
 
-// Binary-search the highest JPEG quality whose output fits the target.
-// makeBlob(quality) must return a Blob. Returns { fit, lowest }.
-async function searchQuality(makeBlob, targetBytes) {
-    const lowest = await makeBlob(0.05);
-    if (lowest.size > targetBytes) return { fit: null, lowest };
+// Finds the output closest to (and not above) the target.
+// encode(scale, quality) -> Blob. Works for any content: photo, wallpaper, scan, text.
+async function fitToTarget(encode, target, maxScale) {
+    const Q = 0.72;               // quality stays good while pixels are reduced first
+    const near = target * 0.95;
+    let best = null, smallest = null, step = 0;
 
-    const top = await makeBlob(0.95);
-    if (top.size <= targetBytes) return { fit: top, lowest };
-
-    let fit = lowest, lo = 0.05, hi = 0.95;
-    for (let i = 0; i < 7; i++) {
-        const mid = (lo + hi) / 2;
-        const b = await makeBlob(mid);
-        if (b.size <= targetBytes) { fit = b; lo = mid; }
-        else hi = mid;
+    async function attempt(s, q) {
+        setProgress(Math.min(95, 15 + (++step) * 4), `Adjusting: ${Math.round(s * 100)}% pixels, ${Math.round(q * 100)}% quality…`);
         await tick();
+        const b = await encode(s, q);
+        if (!smallest || b.size < smallest.size) smallest = b;
+        const ok = b.size <= target;
+        if (ok && (!best || b.size > best.size)) best = b;
+        return ok;
     }
-    return { fit, lowest };
+    async function search(lo, hi, fn) {
+        for (let i = 0; i < 7; i++) {
+            if (best && best.size >= near) return lo;
+            const mid = (lo + hi) / 2;
+            if (await fn(mid)) lo = mid; else hi = mid;
+        }
+        return lo;
+    }
+
+    // 1) Highest resolution, highest quality
+    if (await attempt(maxScale, 1.0)) return { blob: best, reached: true };
+
+    // 2) Full resolution is enough if only quality is lowered a little
+    if (await attempt(maxScale, Q)) {
+        await search(Q, 1.0, q => attempt(maxScale, q));
+        return { blob: best, reached: true };
+    }
+
+    // 3) Reduce pixels
+    const minScale = maxScale * 0.2;
+    if (await attempt(minScale, Q)) {
+        const s = await search(minScale, maxScale, x => attempt(x, Q));
+        await search(Q, 0.95, q => attempt(s, q));   // fine-tune closer to target
+        return { blob: best, reached: true };
+    }
+
+    // 4) Very small target: lower both quality and pixels
+    for (const s of [minScale, minScale * 0.5, minScale * 0.25, minScale * 0.1]) {
+        if (await attempt(s, 0.15)) {
+            await search(0.15, Q, q => attempt(s, q));
+            return { blob: best, reached: true };
+        }
+    }
+    return { blob: smallest, reached: false };
 }
 
-// ===== Image compression =====
+function finish(result, file, target, ext) {
+    const name = file.name.replace(/\.[^.]+$/, '') + '_compressed.' + ext;
+    showResult(result.blob, file.size, name, result.reached);
+    if (result.reached && result.blob.size < target * 0.85) {
+        resultTitle.textContent = '✅ Max quality par bhi file target se chhoti bani';
+    }
+}
+
+// ===== Image compression (JPG, PNG, WEBP, HD wallpapers) =====
 async function compressImage(file, targetBytes) {
     setProgress(10, 'Loading image…');
-    const img = await loadImage(file);
-
-    // Largest scale first, so the highest resolution that fits is kept.
-    const scales = [1, 0.85, 0.7, 0.55, 0.42, 0.3, 0.2, 0.12];
-    let result = null, lowest = null;
-
-    for (let si = 0; si < scales.length; si++) {
-        const s = scales[si];
-        setProgress(15 + Math.round((si / scales.length) * 75), `Optimizing at ${Math.round(s * 100)}% size…`);
-
-        const canvas = document.createElement('canvas');
-        canvas.width  = Math.max(1, Math.round(img.naturalWidth * s));
-        canvas.height = Math.max(1, Math.round(img.naturalHeight * s));
-        const ctx = canvas.getContext('2d');
-        ctx.fillStyle = '#ffffff';                      // PNG/WEBP transparency becomes white, not black
-        ctx.fillRect(0, 0, canvas.width, canvas.height);
-        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-
-        const r = await searchQuality(q => canvasToBlob(canvas, q), targetBytes);
-        lowest = r.lowest;
-        if (r.fit) { result = r.fit; break; }
-        await tick();
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    try {
+        img.src = url;
+        await img.decode();
+    } catch (e) {
+        throw new Error('This image format cannot be opened in this browser');
+    } finally {
+        URL.revokeObjectURL(url);
     }
 
-    setProgress(96, 'Saving…');
-    const outName = file.name.replace(/\.[^.]+$/, '') + '_compressed.jpg';
-    showResult(result || lowest, file.size, outName, !!result);
+    const W = img.naturalWidth, H = img.naturalHeight;
+    const maxScale = Math.min(1, Math.sqrt(MAX_PIXELS / (W * H)));
+
+    const encode = async (s, q) => {
+        const c = newCanvas(W * s, H * s);
+        const ctx = c.getContext('2d');
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(img, 0, 0, c.width, c.height);
+        const blob = await canvasToBlob(c, q);
+        freeCanvas(c);
+        return blob;
+    };
+
+    finish(await fitToTarget(encode, targetBytes, maxScale), file, targetBytes, 'jpg');
 }
 
-// ===== PDF compression =====
-// Renders every page once at the given scale. Pages are kept as canvases so
-// quality can be retuned without re-rendering.
-async function renderPages(pdfJS, scale) {
-    const out = [];
-    for (let p = 1; p <= pdfJS.numPages; p++) {
-        const page = await pdfJS.getPage(p);
-        const vp = page.getViewport({ scale });
-        const canvas = document.createElement('canvas');
-        canvas.width  = Math.max(1, Math.round(vp.width));
-        canvas.height = Math.max(1, Math.round(vp.height));
-        const ctx = canvas.getContext('2d');
-        ctx.fillStyle = '#ffffff';
-        ctx.fillRect(0, 0, canvas.width, canvas.height);
-        await page.render({ canvasContext: ctx, viewport: vp }).promise;
-        out.push({ canvas, pw: vp.width / scale, ph: vp.height / scale });
-        page.cleanup();
-        setProgress(Math.min(70, 10 + Math.round((p / pdfJS.numPages) * 20)), `Rendering page ${p} of ${pdfJS.numPages}…`);
-        await tick();
-    }
-    return out;
-}
-
-async function buildPdf(pages, quality) {
-    const doc = await PDFLib.PDFDocument.create();
-    for (const p of pages) {
-        const jpg = await canvasToBlob(p.canvas, quality);
-        const img = await doc.embedJpg(new Uint8Array(await jpg.arrayBuffer()));
-        const page = doc.addPage([p.pw, p.ph]);
-        page.drawImage(img, { x: 0, y: 0, width: p.pw, height: p.ph });
-    }
-    const bytes = await doc.save({ useObjectStreams: true });
-    return new Blob([bytes], { type: 'application/pdf' });
-}
-
+// ===== PDF compression (text, scanned, photo-only) =====
 async function compressPDF(file, targetBytes) {
     setProgress(5, 'Loading PDF…');
     const pdfJS = await pdfjsLib.getDocument({ data: await file.arrayBuffer() }).promise;
+    const n = pdfJS.numPages;
 
-    // Big documents start lower to keep memory and time under control.
-    const scales = pdfJS.numPages > 20
-        ? [1.2, 1.0, 0.8, 0.6, 0.45, 0.35]
-        : [2.0, 1.5, 1.2, 1.0, 0.8, 0.6, 0.45, 0.35];
+    let largestArea = 1;
+    for (let p = 1; p <= n; p++) {
+        const v = (await pdfJS.getPage(p)).getViewport({ scale: 1 });
+        largestArea = Math.max(largestArea, v.width * v.height);
+    }
+    const maxScale = Math.min(n > 20 ? 2 : 3, Math.sqrt(MAX_PIXELS / largestArea));
 
-    let result = null, lowest = null;
-    try {
-        for (const s of scales) {
-            const pages = await renderPages(pdfJS, s);
-            setProgress(75, `Fitting into target at ${Math.round(s * 100)}% resolution…`);
-            const r = await searchQuality(q => buildPdf(pages, q), targetBytes);
-            lowest = r.lowest;
-            pages.forEach(p => { p.canvas.width = 0; p.canvas.height = 0; }); // free memory
-            if (r.fit) { result = r.fit; break; }
+    // One page in memory at a time, so big documents do not crash the browser.
+    const encode = async (s, q) => {
+        const doc = await PDFLib.PDFDocument.create();
+        for (let p = 1; p <= n; p++) {
+            const page = await pdfJS.getPage(p);
+            const vp = page.getViewport({ scale: s });
+            const c = newCanvas(vp.width, vp.height);
+            await page.render({ canvasContext: c.getContext('2d'), viewport: vp }).promise;
+            const jpg = await canvasToBlob(c, q);
+            freeCanvas(c);
+            page.cleanup();
+            const img = await doc.embedJpg(new Uint8Array(await jpg.arrayBuffer()));
+            const w = vp.width / s, h = vp.height / s;
+            doc.addPage([w, h]).drawImage(img, { x: 0, y: 0, width: w, height: h });
+            progressText.textContent = `Processing page ${p} of ${n}…`;
         }
+        return new Blob([await doc.save({ useObjectStreams: true })], { type: 'application/pdf' });
+    };
+
+    try {
+        finish(await fitToTarget(encode, targetBytes, maxScale), file, targetBytes, 'pdf');
     } finally {
         pdfJS.destroy();
     }
-
-    setProgress(96, 'Saving PDF…');
-    const outName = file.name.replace(/\.[^.]+$/, '') + '_compressed.pdf';
-    showResult(result || lowest, file.size, outName, !!result);
 }
 </script>
 </body>
